@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Refine a saved SPIQ point with Aer exact CPU/GPU expectation values.
+"""Refine a saved SPIQ point with sampled or exact Aer QUBO expectations.
 
 The JSON and QPY bundle preserves the circuit and parameter order selected by
 SPIQ while allowing QAOA refinement to run in a separate Aer environment.
@@ -14,7 +14,7 @@ from pathlib import Path
 
 import numpy as np
 from scipy.optimize import minimize
-from qiskit import qpy
+from qiskit import qpy, transpile
 from qiskit_aer import AerSimulator
 from qiskit_aer.primitives import EstimatorV2
 from qiskit_algorithms.optimizers import AQGD, NFT, SPSA
@@ -22,6 +22,8 @@ from qiskit_algorithms.utils import algorithm_globals
 
 
 OPTIMIZERS = ("cobyla", "nft", "spsa", "aqgd")
+OBJECTIVE_MODES = ("shot", "exact")
+DEFAULT_SHOTS = 10_240
 
 
 def _repo_base() -> Path:
@@ -148,6 +150,40 @@ def _budget_kind(name):
     return "function_evaluations" if name in ("cobyla", "nft") else "iterations"
 
 
+def _diagonal_ising_terms(operator):
+    """Return real coefficients and little-endian qubits for a diagonal Ising op."""
+    terms = []
+    for label, coefficient in operator.to_list():
+        if "X" in label or "Y" in label:
+            raise ValueError(f"Shot objective requires a diagonal Ising operator: {label}")
+        if abs(complex(coefficient).imag) > 1e-10:
+            raise ValueError(f"Shot objective requires real coefficients: {coefficient}")
+        qubits = tuple(index for index, pauli in enumerate(reversed(label)) if pauli == "Z")
+        terms.append((qubits, float(complex(coefficient).real)))
+    return terms
+
+
+def _sampled_qubo_energy(counts, terms, offset):
+    """Compute a QUBO expectation from Aer measurement counts."""
+    shots = int(sum(counts.values()))
+    if shots <= 0:
+        raise ValueError("Measurement counts are empty")
+
+    bitstrings = [key.replace(" ", "") for key in counts]
+    if any(len(bits) > 63 for bits in bitstrings):
+        raise ValueError("Shot objective currently supports at most 63 qubits")
+    states = np.asarray([int(bits, 2) for bits in bitstrings], dtype=np.uint64)
+    weights = np.asarray(list(counts.values()), dtype=float)
+    energies = np.full(len(states), float(offset), dtype=float)
+    for qubits, coefficient in terms:
+        eigenvalue = np.ones(len(states), dtype=float)
+        for qubit in qubits:
+            bit = ((states >> np.uint64(qubit)) & np.uint64(1)).astype(float)
+            eigenvalue *= 1.0 - 2.0 * bit
+        energies += coefficient * eigenvalue
+    return float(np.dot(weights, energies) / shots)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--spiq-json", required=True, type=Path)
@@ -158,6 +194,24 @@ def main() -> None:
         help="Allow a trusted legacy bundle without complete QPY identity metadata.",
     )
     parser.add_argument("--device", choices=("CPU", "GPU"), default="GPU")
+    parser.add_argument(
+        "--objective-mode",
+        choices=OBJECTIVE_MODES,
+        default="shot",
+        help="Use finite-shot sampling (default) or an exact expectation value.",
+    )
+    parser.add_argument(
+        "--shots",
+        type=int,
+        default=DEFAULT_SHOTS,
+        help=f"Measurements per shot-based objective evaluation (default: {DEFAULT_SHOTS}).",
+    )
+    parser.add_argument(
+        "--simulator-seed",
+        type=int,
+        default=0,
+        help="Seed for the reproducible sequence of Aer sampling seeds (default: 0).",
+    )
     parser.add_argument(
         "--initialization",
         choices=("spiq", "fixed", "random"),
@@ -209,6 +263,8 @@ def main() -> None:
         parser.error("--maxiter must be non-negative")
     if args.progress_every < 0:
         parser.error("--progress-every must be non-negative")
+    if args.shots <= 0:
+        parser.error("--shots must be positive")
 
     bundle_path = args.spiq_json.resolve()
     bundle, pcirc, circuit_path, circuit_hash = _load_bundle(
@@ -249,19 +305,53 @@ def main() -> None:
         "device": args.device,
         "precision": "double",
     }
-    estimator = EstimatorV2(
-        options={
-            "default_precision": 0.0,
-            "backend_options": backend_options,
-        }
-    )
+    simulator = None
+    estimator = None
+    compiled = None
+    compiled_parameters = None
+    ising_terms = None
+    sampling_rng = None
+    evaluation_seeds = []
+    if args.objective_mode == "exact":
+        estimator = EstimatorV2(
+            options={
+                "default_precision": 0.0,
+                "backend_options": backend_options,
+            }
+        )
+    else:
+        simulator = AerSimulator(**backend_options)
+        measured = pcirc.copy()
+        measured.measure_all()
+        compiled = transpile(measured, simulator, optimization_level=0)
+        compiled_parameters = {parameter.name: parameter for parameter in compiled.parameters}
+        parameter_names = [parameter.name for parameter in pcirc.parameters]
+        if set(compiled_parameters) != set(parameter_names):
+            raise ValueError("Transpilation changed the circuit parameter names")
+        ising_terms = _diagonal_ising_terms(operator)
+        sampling_rng = np.random.default_rng(args.simulator_seed)
     timings, history, parameter_history = [], [], []
 
     def energy(theta):
         start = time.perf_counter()
         parameters = np.asarray(theta, dtype=float)
-        result = estimator.run([(pcirc, operator, parameters)]).result()
-        value = float(np.asarray(result[0].data.evs).reshape(-1)[0]) + float(offset)
+        if args.objective_mode == "exact":
+            result = estimator.run([(pcirc, operator, parameters)]).result()
+            value = float(np.asarray(result[0].data.evs).reshape(-1)[0]) + float(offset)
+        else:
+            evaluation_seed = int(sampling_rng.integers(0, np.iinfo(np.int32).max))
+            evaluation_seeds.append(evaluation_seed)
+            parameter_values = {
+                compiled_parameters[parameter.name]: value
+                for parameter, value in zip(pcirc.parameters, parameters)
+            }
+            bound = compiled.assign_parameters(parameter_values, inplace=False)
+            counts = simulator.run(
+                bound,
+                shots=args.shots,
+                seed_simulator=evaluation_seed,
+            ).result().get_counts()
+            value = _sampled_qubo_energy(counts, ising_terms, offset)
         timings.append(time.perf_counter() - start)
         history.append(value)
         parameter_history.append(parameters.tolist())
@@ -312,6 +402,12 @@ def main() -> None:
     trace_best_parameters = parameter_history[trace_best_index]
     payload = {
         "device": args.device,
+        "objective_mode": args.objective_mode,
+        "shots": args.shots if args.objective_mode == "shot" else None,
+        "simulator_seed": (
+            args.simulator_seed if args.objective_mode == "shot" else None
+        ),
+        "evaluation_seeds": evaluation_seeds,
         "spiq_json": str(bundle_path),
         "spiq_json_sha256": _sha256(bundle_path),
         "qpy": str(circuit_path),
@@ -372,6 +468,7 @@ def main() -> None:
         "objective_history_qubo",
         "parameter_history",
         "evaluation_seconds",
+        "evaluation_seeds",
     }
     printed_payload = {
         key: value for key, value in payload.items() if key not in verbose_fields

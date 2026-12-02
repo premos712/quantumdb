@@ -5,6 +5,18 @@ See `RESULTS_INDEX.md` for which week folder holds which run.
 
 ---
 
+## 2026-12-02: GPU refinement adds a finite-shot objective
+
+**Files:** `experiments/gpu_qaoa_refinement.py`, `experiments/test_gpu_qaoa_optimizers.py`, `experiments/SPIQ_GPU_QAOA_GUIDE.md`.
+
+**What changed:** GPU refinement now defaults to a reproducible 10,240-shot QUBO-energy estimate, matching the sampled CPU pipeline. `--objective-mode exact` preserves the previous exact-statevector objective. The result records the objective mode, shot count, root simulator seed, and the independent seed used for every evaluation.
+
+**Why:** optimizer studies that select the best point by measured energy must use the same finite-shot objective on CPU and GPU. This adds sampling noise only; it does not model hardware gate or readout noise.
+
+**Checks:** focused tests verify Qiskit bit order, QUBO offset handling, rejection of non-diagonal observables, optimizer dispatch, and SPSA reproducibility. The official Week108 P4 bundle also completes a sampled GPU smoke run.
+
+---
+
 ## 2026-12-02: GPU refinement supports the formulation optimizer set
 
 **Files:** `experiments/gpu_qaoa_refinement.py`, `experiments/test_gpu_qaoa_optimizers.py`, `experiments/SPIQ_GPU_QAOA_GUIDE.md`, `requirements-gpu.txt`.

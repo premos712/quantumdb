@@ -1,6 +1,6 @@
 # Running SPIQ + QAOA with GPU Acceleration
 
-This guide explains how to run SPIQ-initialized QAOA with NVIDIA GPU acceleration. Given a supported join-ordering input, the code builds its QUBO, uses SPIQ to initialize a QAOA circuit whose gates have independent parameters, and then refines those parameters with GPU statevector simulation.
+This guide explains how to run SPIQ-initialized QAOA with NVIDIA GPU acceleration. Given a supported join-ordering input, the code builds its QUBO, uses SPIQ to initialize a QAOA circuit whose gates have independent parameters, and then refines those parameters with GPU simulation. The refinement objective defaults to 10,240-shot sampling to match the CPU pipeline; exact statevector expectation values remain available with `--objective-mode exact`.
 
 ## 1. Why use a GPU?
 
@@ -24,7 +24,7 @@ JOO input JSON
     v
 SPIQ JSON bundle + per-gate-parameterized circuit QPY
     |
-    | GPU: Aer exact-statevector expectation for each QAOA objective call
+    | GPU: Aer 10,240-shot estimate (default) or exact expectation
     | CPU: selected optimizer chooses the next parameter vector
     v
 optimized parameters + QUBO-energy history
@@ -182,13 +182,16 @@ The GPU runner consumes the primary `relaxed_initial_point`. If SPIQ exports add
 
 `--skip-exact-ground-state` skips only the exponential reference ground-state calculation; it does not skip SPIQ. It is recommended for larger inputs. The default Qiskit statevector sanity check validates the SPIQ point. Use `--skip-statevector-verification` only when the problem is too large for CPU memory, and then perform the CPU/GPU initial-point validation described in Section 8.
 
-## 7. Step two: run QAOA refinement on GPU
+## 7. Step two: run shot-based QAOA refinement on GPU
 
 ```bash
 CUDA_VISIBLE_DEVICES=0 "$GPU_PY" experiments/gpu_qaoa_refinement.py \
   --spiq-json "$OUT/spiq/spiq_initial_point_example_reps2_4rel_3pred.json" \
   --qpy "$OUT/spiq/spiq_pcirc_example_reps2_4rel_3pred.qpy" \
   --device GPU \
+  --objective-mode shot \
+  --shots 10240 \
+  --simulator-seed 0 \
   --optimizer cobyla \
   --initialization spiq \
   --maxiter 400 \
@@ -196,24 +199,17 @@ CUDA_VISIBLE_DEVICES=0 "$GPU_PY" experiments/gpu_qaoa_refinement.py \
   --output "$OUT/qaoa_gpu_spiq.json"
 ```
 
-The essential implementation is:
+The default objective measures the circuit and computes the sampled QUBO expectation:
 
 ```python
-operator, offset = qubo.to_ising()
-estimator = EstimatorV2(options={
-    "default_precision": 0.0,
-    "backend_options": {
-        "method": "statevector",
-        "device": "GPU",
-        "precision": "double",
-    },
-})
-
-result = estimator.run([(pcirc, operator, theta)]).result()
-energy_qubo = float(result[0].data.evs) + float(offset)
+bound = measured_circuit.assign_parameters(theta)
+counts = simulator.run(bound, shots=10240, seed_simulator=evaluation_seed).result().get_counts()
+energy_qubo = sum(count * qubo_energy(bits) for bits, count in counts.items()) / 10240
 ```
 
-The Ising `offset` must be added back to the expectation value to recover the original QUBO energy convention. Omitting it usually preserves rankings within one QUBO, but breaks numerical comparisons between CPU/GPU results, ground energies, and reports.
+Each objective call receives a fresh seed drawn reproducibly from `--simulator-seed`, so repeated evaluations contain independent shot noise while the complete run remains reproducible. This is noiseless simulation with finite sampling; it does not add hardware gate or readout errors.
+
+Use `--objective-mode exact` to recover the previous `EstimatorV2` exact-statevector objective. In exact mode the Ising `offset` is added back to recover the original QUBO energy convention.
 
 If the circuit is transpiled and receives a layout, map the observable to the same layout before evaluation. The generic project runner directly loads the saved QPY circuit and therefore does not perform another layout transformation.
 
@@ -231,7 +227,7 @@ If the circuit is transpiled and receives a layout, map the observable to the sa
 
 The runner saves every evaluated parameter vector, its energy, and its evaluation time in call order. It also records the optimizer-returned point separately from the lowest-energy point observed in the trace.
 
-For example, run NFT on the same exact GPU objective with:
+For example, run NFT on the sampled GPU objective with:
 
 ```bash
 CUDA_VISIBLE_DEVICES=0 "$GPU_PY" experiments/gpu_qaoa_refinement.py \
@@ -244,8 +240,8 @@ CUDA_VISIBLE_DEVICES=0 "$GPU_PY" experiments/gpu_qaoa_refinement.py \
   --output "$OUT/qaoa_gpu_spiq_nft.json"
 ```
 
-The optimizer runs on the CPU and requests objective values from Aer; the
-statevector expectation calculation is the part executed on the selected GPU.
+The optimizer runs on the CPU and requests objective values from Aer; circuit
+simulation and sampling are executed on the selected GPU.
 
 ## 8. Verify CPU/GPU equivalence at the initial point
 
@@ -255,12 +251,12 @@ Evaluate the same bundle once on each backend before optimization:
 "$GPU_PY" experiments/gpu_qaoa_refinement.py \
   --spiq-json "$OUT/spiq/spiq_initial_point_example_reps2_4rel_3pred.json" \
   --qpy "$OUT/spiq/spiq_pcirc_example_reps2_4rel_3pred.qpy" \
-  --device CPU --maxiter 0 --output "$OUT/initial_cpu.json"
+  --device CPU --objective-mode exact --maxiter 0 --output "$OUT/initial_cpu.json"
 
 CUDA_VISIBLE_DEVICES=0 "$GPU_PY" experiments/gpu_qaoa_refinement.py \
   --spiq-json "$OUT/spiq/spiq_initial_point_example_reps2_4rel_3pred.json" \
   --qpy "$OUT/spiq/spiq_pcirc_example_reps2_4rel_3pred.qpy" \
-  --device GPU --maxiter 0 --output "$OUT/initial_gpu.json"
+  --device GPU --objective-mode exact --maxiter 0 --output "$OUT/initial_gpu.json"
 
 "$GPU_PY" - "$OUT/initial_cpu.json" "$OUT/initial_gpu.json" <<'PY'
 import json, math, sys
